@@ -7,7 +7,7 @@ import "../nostr"
 
 VERSION :: "0.1.0"
 
-SUPPORTED_NIPS :: [?]int{1, 9, 11, 40, 45, 70}
+SUPPORTED_NIPS :: [?]int{1, 9, 11, 40, 42, 45, 59, 70}
 
 MAX_MESSAGE_LENGTH :: 524_288
 MAX_SUBSCRIPTIONS :: 20
@@ -19,10 +19,15 @@ MAX_CONTENT_LENGTH :: 102_400
 // Events with created_at further in the future than this are rejected.
 CREATED_AT_UPPER_LIMIT :: 900
 MAX_SUBSCRIPTION_ID_LENGTH :: 64
+// Distinct pubkeys one connection may authenticate as (NIP-42).
+MAX_AUTH_PUBKEYS :: 16
 
 Config :: struct {
 	port:         int,
 	database_url: string,
+	// Public relay URL; its host is checked against AUTH events. Defaults to
+	// the Host header of the WebSocket request.
+	relay_url:    string,
 	web_root:     string,
 	name:         string,
 	description:  string,
@@ -44,6 +49,7 @@ config_from_env :: proc() -> Config {
 	return Config {
 		port = port if ok else 8080,
 		database_url = env("DATABASE_URL", "postgres://postgres:postgres@localhost:5432/nostr"),
+		relay_url = env("RELAY_URL", ""),
 		web_root = env("WEB_ROOT", "public"),
 		name = env("RELAY_NAME", "odin-nostr-relay"),
 		description = env("RELAY_DESCRIPTION", "A Nostr relay implemented in Odin"),

@@ -295,7 +295,8 @@ save_tx :: proc(conn: ^PGconn, ev: nostr.Event) -> (result: Save_Result, err: Db
 }
 
 // Apply a NIP-09 deletion request: remove the referenced events that were
-// published by the same author.
+// published by the same author, and gift wraps addressed to the author
+// (NIP-59). References to anything else are silently ignored.
 db_apply_deletion :: proc(ev: nostr.Event) -> (err: Db_Error) {
 	conn := acquire()
 	defer release(conn)
@@ -327,20 +328,38 @@ db_apply_deletion :: proc(ev: nostr.Event) -> (err: Db_Error) {
 	if len(ids) > 0 {
 		p := params_make()
 		sql := fmt.tprintf(
-			"DELETE FROM event WHERE pubkey = %s AND kind <> 5 AND id = ANY(%s::text[])",
-			add(&p, ev.pubkey),
+			`DELETE FROM event
+			 WHERE kind <> 5 AND id = ANY(%s::text[])
+			   AND (pubkey = %s OR (kind = %d AND tagvalues && %s::text[]))`,
 			add(&p, text_array(ids[:])),
+			add(&p, ev.pubkey),
+			nostr.GIFT_WRAP_KIND,
+			add(&p, text_array({strings.concatenate({"p:", ev.pubkey}, context.temp_allocator)})),
 		)
 		exec(conn, sql, p.values[:]) or_return
 	}
 	return nil
 }
 
-// The WHERE clause for one filter.
+// The WHERE clause for one filter. Gift wraps are only matched for their
+// recipients among the `authed` pubkeys, so that hidden events neither take
+// `limit` slots nor show up in counts.
 @(private = "file")
-where_clause :: proc(p: ^Params, f: nostr.Filter, now: i64) -> string {
+where_clause :: proc(p: ^Params, f: nostr.Filter, now: i64, authed: []string) -> string {
 	b := strings.builder_make(context.temp_allocator)
 	fmt.sbprintf(&b, "(expiration IS NULL OR expiration > %s::bigint)", add_int(p, now))
+	if nostr.filter_may_match_gift_wrap(f) {
+		hidden := fmt.tprintf("kind NOT IN (%d, %d)", nostr.GIFT_WRAP_KIND, nostr.EPHEMERAL_GIFT_WRAP_KIND)
+		if len(authed) == 0 {
+			fmt.sbprintf(&b, " AND %s", hidden)
+		} else {
+			recipients := make([]string, len(authed), context.temp_allocator)
+			for pk, i in authed {
+				recipients[i] = strings.concatenate({"p:", pk}, context.temp_allocator)
+			}
+			fmt.sbprintf(&b, " AND (%s OR tagvalues && %s::text[])", hidden, add(p, text_array(recipients)))
+		}
+	}
 	if f.has_ids {
 		fmt.sbprintf(&b, " AND id = ANY(%s::text[])", add(p, text_array(f.ids)))
 	}
@@ -367,11 +386,11 @@ where_clause :: proc(p: ^Params, f: nostr.Filter, now: i64) -> string {
 }
 
 // Stored events matching the filter as raw JSON, newest first.
-db_query :: proc(f: nostr.Filter, now: i64, limit: i64) -> (events: []string, err: Db_Error) {
+db_query :: proc(f: nostr.Filter, now: i64, limit: i64, authed: []string) -> (events: []string, err: Db_Error) {
 	conn := acquire()
 	defer release(conn)
 	p := params_make()
-	w := where_clause(&p, f, now)
+	w := where_clause(&p, f, now, authed)
 	sql := fmt.tprintf(
 		"SELECT raw FROM event WHERE %s ORDER BY created_at DESC, id ASC LIMIT %s::bigint",
 		w,
@@ -386,7 +405,7 @@ db_query :: proc(f: nostr.Filter, now: i64, limit: i64) -> (events: []string, er
 }
 
 // Number of stored events matching any of the filters (NIP-45).
-db_count :: proc(filters: []nostr.Filter, now: i64) -> (n: int, err: Db_Error) {
+db_count :: proc(filters: []nostr.Filter, now: i64, authed: []string) -> (n: int, err: Db_Error) {
 	conn := acquire()
 	defer release(conn)
 	p := params_make()
@@ -394,7 +413,7 @@ db_count :: proc(filters: []nostr.Filter, now: i64) -> (n: int, err: Db_Error) {
 	strings.write_string(&b, "SELECT count(*) FROM event WHERE ")
 	for f, i in filters {
 		if i > 0 {strings.write_string(&b, " OR ")}
-		fmt.sbprintf(&b, "(%s)", where_clause(&p, f, now))
+		fmt.sbprintf(&b, "(%s)", where_clause(&p, f, now, authed))
 	}
 	r := exec(conn, strings.to_string(b), p.values[:]) or_return
 	return first_int(r), nil

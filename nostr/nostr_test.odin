@@ -185,3 +185,77 @@ test_schnorr_vectors :: proc(t: ^testing.T) {
 		testing.expect_value(t, schnorr_verify(pk, msg[:], sig), v.ok)
 	}
 }
+
+// Generated with nak (secret key 0x...03).
+AUTH_EVENT :: `{"kind":22242,"id":"f967f3c04142aeafef634b90f5c127c68be1acdfc08767a6a5674774ec73861b","pubkey":"f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9","created_at":1700000000,"tags":[["relay","wss://Relay.Example.com/"],["challenge","0123456789abcdef0123456789abcdef"]],"content":"","sig":"5a7c7611da43d92402df870d04197f6f2a49a314b7b428a6f41d2fc37c5b1d4057442ef9f1b8fc0b8a4baa9e9a74ece085fe73c4053464110b1bd7f05f9e3e0a"}`
+AUTH_CHALLENGE :: "0123456789abcdef0123456789abcdef"
+
+@(test)
+test_url_host :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	testing.expect_value(t, url_host("wss://Relay.Example.com/"), "relay.example.com")
+	testing.expect_value(t, url_host("ws://localhost:8080/path?x"), "localhost")
+	testing.expect_value(t, url_host("relay.example.com:443"), "relay.example.com")
+	testing.expect_value(t, url_host("relay.example.com."), "relay.example.com")
+	testing.expect_value(t, url_host("ws://[::1]:8080"), "[::1]")
+}
+
+@(test)
+test_validate_auth :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	ev := parse_event(t, AUTH_EVENT)
+	err, ok := validate_auth(ev, AUTH_CHALLENGE, "relay.example.com", 1700000000)
+	testing.expectf(t, ok, "validate_auth: %s", err)
+	// The relay URL is compared by host only.
+	_, ok = validate_auth(ev, AUTH_CHALLENGE, "relay.example.com:8443", 1700000100)
+	testing.expect(t, ok)
+	_, ok = validate_auth(ev, AUTH_CHALLENGE, "", 1700000000)
+	testing.expect(t, ok)
+
+	err, _ = validate_auth(ev, "ffffffffffffffffffffffffffffffff", "relay.example.com", 1700000000)
+	testing.expect_value(t, err, "invalid: challenge does not match")
+	err, _ = validate_auth(ev, "", "relay.example.com", 1700000000)
+	testing.expect_value(t, err, "invalid: challenge does not match")
+	err, _ = validate_auth(ev, AUTH_CHALLENGE, "other.example.com", 1700000000)
+	testing.expect_value(t, err, "invalid: relay does not match")
+	err, _ = validate_auth(ev, AUTH_CHALLENGE, "relay.example.com", 1700000601)
+	testing.expect_value(t, err, "invalid: auth event created_at is out of range")
+	err, _ = validate_auth(ev, AUTH_CHALLENGE, "relay.example.com", 1699999399)
+	testing.expect_value(t, err, "invalid: auth event created_at is out of range")
+
+	bad := ev
+	bad.kind = 1
+	err, _ = validate_auth(bad, AUTH_CHALLENGE, "relay.example.com", 1700000000)
+	testing.expect_value(t, err, "invalid: auth event must be kind 22242")
+	bad = ev
+	bad.tags = {{"relay", "wss://relay.example.com"}}
+	err, _ = validate_auth(bad, AUTH_CHALLENGE, "relay.example.com", 1700000000)
+	testing.expect_value(t, err, "invalid: challenge does not match")
+	// Tags are covered by the id.
+	bad = ev
+	bad.tags = {{"relay", "wss://other.example.com"}, {"challenge", "ffffffffffffffffffffffffffffffff"}}
+	err, _ = validate_auth(bad, "ffffffffffffffffffffffffffffffff", "other.example.com", 1700000000)
+	testing.expect_value(t, err, "invalid: event id does not match")
+}
+
+@(test)
+test_gift_wrap_visibility :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	ev := parse_event(t, EVENT_WITH_ESCAPES) // p tag "bbbb"
+	testing.expect(t, visible_to(ev, nil))
+	ev.kind = GIFT_WRAP_KIND
+	testing.expect(t, !visible_to(ev, nil))
+	testing.expect(t, !visible_to(ev, {"aaaa"}))
+	testing.expect(t, visible_to(ev, {"aaaa", "bbbb"}))
+	ev.kind = EPHEMERAL_GIFT_WRAP_KIND
+	testing.expect(t, !visible_to(ev, {"aaaa"}))
+	testing.expect(t, visible_to(ev, {"bbbb"}))
+
+	testing.expect(t, filter_may_match_gift_wrap(parse_filter(t, `{}`)))
+	testing.expect(t, filter_may_match_gift_wrap(parse_filter(t, `{"#p":["bbbb"]}`)))
+	testing.expect(t, filter_may_match_gift_wrap(parse_filter(t, `{"kinds":[1,1059]}`)))
+	testing.expect(t, filter_may_match_gift_wrap(parse_filter(t, `{"kinds":[21059]}`)))
+	testing.expect(t, !filter_may_match_gift_wrap(parse_filter(t, `{"kinds":[1,4]}`)))
+	testing.expect(t, !filter_requests_gift_wrap(parse_filter(t, `{"#p":["bbbb"]}`)))
+	testing.expect(t, filter_requests_gift_wrap(parse_filter(t, `{"kinds":[1059]}`)))
+}

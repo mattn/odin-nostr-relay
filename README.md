@@ -14,8 +14,10 @@ A [Nostr](https://github.com/nostr-protocol/nostr) relay written in [Odin](https
 - NIP-09: Event deletion
 - NIP-11: Relay information document
 - NIP-40: Expiration timestamp
+- NIP-42: Authentication of clients to relays
 - NIP-45: Event counts
-- NIP-70: Protected events (rejected, since there is no NIP-42 auth)
+- NIP-59: Gift wraps (served only to their authenticated recipients)
+- NIP-70: Protected events (accepted only from their authenticated author)
 
 ## Running
 
@@ -30,6 +32,7 @@ The relay listens on port 8080. Configuration is done with environment variables
 | `DATABASE_URL` | `postgres://postgres:postgres@localhost:5432/nostr` |
 | `PORT` | `8080` |
 | `WEB_ROOT` | `public` |
+| `RELAY_URL` | (unset; the host of AUTH `relay` tags is checked against the `Host` header) |
 | `RELAY_NAME` | `odin-nostr-relay` |
 | `RELAY_DESCRIPTION` | `A Nostr relay implemented in Odin` |
 | `RELAY_PUBKEY` / `RELAY_CONTACT` / `RELAY_ICON` | (unset) |

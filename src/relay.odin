@@ -1,15 +1,18 @@
 package main
 
+import "core:crypto"
 import "core:encoding/json"
 import "core:mem/virtual"
 import "core:net"
+import "core:slice"
 import "core:strings"
 import "core:sync"
 import "core:time"
 import "core:unicode/utf8"
 import "../nostr"
 
-// Nostr protocol handling (NIP-01, NIP-09, NIP-40, NIP-45, NIP-70).
+// Nostr protocol handling (NIP-01, NIP-09, NIP-40, NIP-42, NIP-45, NIP-59,
+// NIP-70).
 
 Subscription :: struct {
 	// Owns the id and the filters.
@@ -25,6 +28,11 @@ Client :: struct {
 	mu:     sync.Mutex,
 	subs:   map[string]^Subscription,
 	closed: bool,
+	// NIP-42 state. Only the connection thread changes `authed`, holding
+	// `mu`; broadcasting threads read it under `mu`.
+	challenge: [32]u8,
+	host:      string, // expected host of the AUTH relay tag
+	authed:    [dynamic]string,
 }
 
 @(private = "file")
@@ -36,9 +44,17 @@ now :: proc() -> i64 {
 	return time.time_to_unix(time.now())
 }
 
-client_register :: proc(sock: net.TCP_Socket) -> ^Client {
+client_register :: proc(sock: net.TCP_Socket, host: string) -> ^Client {
 	c := new(Client)
 	c.sock = sock
+	c.host = strings.clone(host)
+	random: [16]u8
+	crypto.rand_bytes(random[:])
+	hex := "0123456789abcdef"
+	for b, i in random {
+		c.challenge[2 * i] = hex[b >> 4]
+		c.challenge[2 * i + 1] = hex[b & 0xF]
+	}
 	sync.rw_mutex_lock(&clients_mu)
 	clients[c] = {}
 	sync.rw_mutex_unlock(&clients_mu)
@@ -54,6 +70,11 @@ client_unregister :: proc(c: ^Client) {
 		subscription_free(sub)
 	}
 	delete(c.subs)
+	for pk in c.authed {
+		delete(pk)
+	}
+	delete(c.authed)
+	delete(c.host)
 	free(c)
 }
 
@@ -90,6 +111,15 @@ client_is_closed :: proc(c: ^Client) -> bool {
 	return c.closed
 }
 
+// Send the NIP-42 challenge.
+client_send_auth :: proc(c: ^Client) {
+	b := strings.builder_make(context.temp_allocator)
+	strings.write_string(&b, `["AUTH",`)
+	nostr.write_quoted(&b, string(c.challenge[:]))
+	strings.write_byte(&b, ']')
+	client_send(c, strings.to_string(b))
+}
+
 // Deliver a newly accepted event to every matching live subscription.
 @(private = "file")
 broadcast :: proc(ev: nostr.Event) {
@@ -98,6 +128,11 @@ broadcast :: proc(ev: nostr.Event) {
 	defer sync.rw_mutex_shared_unlock(&clients_mu)
 	for c in clients {
 		sync.mutex_lock(&c.mu)
+		// NIP-59: gift wraps only go to their authenticated recipients.
+		if !nostr.visible_to(ev, c.authed[:]) {
+			sync.mutex_unlock(&c.mu)
+			continue
+		}
 		for id, sub in c.subs {
 			if nostr.filters_match_any(sub.filters, ev) {
 				msg := event_msg(id, raw)
@@ -217,6 +252,8 @@ handle_message :: proc(c: ^Client, text: string) {
 		if id, ok := sub_id(c, args[0]); ok {handle_req(c, id, args[1:])}
 	case cmd == "COUNT" && len(args) >= 1:
 		if id, ok := sub_id(c, args[0]); ok {handle_count(c, id, args[1:])}
+	case cmd == "AUTH" && len(args) == 1:
+		handle_auth(c, args[0])
 	case cmd == "CLOSE" && len(args) == 1:
 		if id, ok := sub_id(c, args[0]); ok {remove_subscription(c, id)}
 	case:
@@ -252,7 +289,7 @@ remove_subscription :: proc(c: ^Client, id: string) {
 
 // Parse the filters of a REQ or COUNT with `allocator`.
 @(private = "file")
-parse_filters :: proc(values: []json.Value, allocator := context.temp_allocator) -> (filters: []nostr.Filter, err: string) {
+parse_filters :: proc(c: ^Client, values: []json.Value, allocator := context.temp_allocator) -> (filters: []nostr.Filter, err: string) {
 	if len(values) == 0 {return nil, "error: at least one filter is required"}
 	if len(values) > MAX_FILTERS {return nil, "error: too many filters"}
 	filters = make([]nostr.Filter, len(values), allocator)
@@ -262,6 +299,15 @@ parse_filters :: proc(values: []json.Value, allocator := context.temp_allocator)
 			return nil, strings.concatenate({"error: ", e}, context.temp_allocator)
 		}
 		filters[i] = f
+	}
+	// Ask clients that want gift wraps to authenticate first. Other
+	// filters still have gift wraps removed by the database query.
+	if len(c.authed) == 0 {
+		for f in filters {
+			if nostr.filter_requests_gift_wrap(f) {
+				return nil, "auth-required: gift wraps are only served to their authenticated recipients"
+			}
+		}
 	}
 	return filters, ""
 }
@@ -280,7 +326,7 @@ handle_req :: proc(c: ^Client, id: string, values: []json.Value) {
 		return
 	}
 	alloc := virtual.arena_allocator(&sub.arena)
-	filters, err := parse_filters(values, alloc)
+	filters, err := parse_filters(c, values, alloc)
 	if err != "" {
 		subscription_free(sub)
 		remove_subscription(c, id)
@@ -295,7 +341,7 @@ handle_req :: proc(c: ^Client, id: string, values: []json.Value) {
 	for f in filters {
 		limit := clamp(f.limit.? or_else DEFAULT_LIMIT, 0, MAX_LIMIT)
 		if limit == 0 {continue}
-		rows, db_err := db_query(f, ts, limit)
+		rows, db_err := db_query(f, ts, limit, c.authed[:])
 		if msg, failed := db_err.?; failed {
 			subscription_free(sub)
 			remove_subscription(c, id)
@@ -325,12 +371,12 @@ handle_req :: proc(c: ^Client, id: string, values: []json.Value) {
 
 @(private = "file")
 handle_count :: proc(c: ^Client, id: string, values: []json.Value) {
-	filters, err := parse_filters(values)
+	filters, err := parse_filters(c, values)
 	if err != "" {
 		client_send(c, closed_msg(id, err))
 		return
 	}
-	n, db_err := db_count(filters, now())
+	n, db_err := db_count(filters, now(), c.authed[:])
 	if msg, failed := db_err.?; failed {
 		client_send(c, closed_msg(id, msg))
 		return
@@ -355,7 +401,7 @@ handle_event :: proc(c: ^Client, v: json.Value) {
 		client_send(c, ok_msg(id, false, "invalid: malformed event"))
 		return
 	}
-	msg, accepted := accept(ev)
+	msg, accepted := accept(c, ev)
 	client_send(c, ok_msg(ev.id, accepted, msg))
 }
 
@@ -370,7 +416,7 @@ has_nul :: proc(ev: nostr.Event) -> bool {
 }
 
 @(private = "file")
-accept :: proc(ev: nostr.Event) -> (msg: string, accepted: bool) {
+accept :: proc(c: ^Client, ev: nostr.Event) -> (msg: string, accepted: bool) {
 	ts := now()
 	if len(ev.tags) > MAX_EVENT_TAGS {return "invalid: too many tags", false}
 	if len(ev.content) > MAX_CONTENT_LENGTH {return "invalid: content too long", false}
@@ -379,9 +425,9 @@ accept :: proc(ev: nostr.Event) -> (msg: string, accepted: bool) {
 	}
 	if err, valid := nostr.validate(ev); !valid {return err, false}
 	if nostr.is_expired(ev, ts) {return "invalid: event has expired", false}
-	// NIP-70: without NIP-42 auth we cannot tell who is publishing.
-	if nostr.has_tag(ev, "-") {
-		return "auth-required: protected events are not accepted by this relay", false
+	// NIP-70: only the authenticated author may publish protected events.
+	if nostr.has_tag(ev, "-") && !slice.contains(c.authed[:], ev.pubkey) {
+		return "auth-required: this event may only be published by its author", false
 	}
 
 	if nostr.classify(ev.kind) == .Ephemeral {
@@ -407,4 +453,33 @@ accept :: proc(ev: nostr.Event) -> (msg: string, accepted: bool) {
 		return "blocked: event was deleted by its author", false
 	}
 	return "", false
+}
+
+@(private = "file")
+handle_auth :: proc(c: ^Client, v: json.Value) {
+	ev, ok := nostr.event_from_json(v, context.temp_allocator)
+	if !ok {
+		id := ""
+		if obj, is_obj := v.(json.Object); is_obj {
+			id = obj["id"].(json.String) or_else ""
+		}
+		client_send(c, ok_msg(id, false, "invalid: malformed event"))
+		return
+	}
+	err, valid := nostr.validate_auth(ev, string(c.challenge[:]), c.host, now())
+	if !valid {
+		client_send(c, ok_msg(ev.id, false, err))
+		return
+	}
+	if !slice.contains(c.authed[:], ev.pubkey) {
+		if len(c.authed) >= MAX_AUTH_PUBKEYS {
+			client_send(c, ok_msg(ev.id, false, "restricted: too many authenticated pubkeys"))
+			return
+		}
+		pk := strings.clone(ev.pubkey)
+		sync.mutex_lock(&c.mu)
+		append(&c.authed, pk)
+		sync.mutex_unlock(&c.mu)
+	}
+	client_send(c, ok_msg(ev.id, true, ""))
 }
