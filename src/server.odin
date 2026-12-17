@@ -8,6 +8,7 @@ import "core:mem/virtual"
 import "core:net"
 import "core:os"
 import "core:strings"
+import "core:sync"
 import "core:time"
 import "../nostr"
 
@@ -175,7 +176,7 @@ serve_static :: proc(sock: net.TCP_Socket, req: Request) {
 }
 
 // Entry point of a connection thread.
-handle_connection :: proc(sock: net.TCP_Socket) {
+handle_connection :: proc(sock: net.TCP_Socket, peer: net.Endpoint) {
 	// Per-connection scratch memory. The default temp allocator would keep a
 	// zeroed 4 MiB heap block per thread, and glibc keeps that memory
 	// resident after the thread exits; a virtual memory arena is unmapped.
@@ -201,7 +202,7 @@ handle_connection :: proc(sock: net.TCP_Socket) {
 		// Clients may stay idle for a long time once subscribed.
 		net.set_option(sock, .Receive_Timeout, time.Duration(0))
 		accept_websocket(sock, key)
-		websocket_session(&r, relay_host(req))
+		websocket_session(&r, relay_host(req), client_ip(req, peer))
 	case req.method == "OPTIONS":
 		respond(sock, "204 No Content", CORS_HEADERS, nil)
 	case strings.contains(req.headers["accept"] or_else "", "application/nostr+json"):
@@ -284,12 +285,62 @@ relay_host :: proc(req: Request) -> string {
 	return nostr.url_host(host)
 }
 
+MAX_IP_LENGTH :: 64
+
+// The client address. The relay runs behind a proxy (Cloudflare Tunnel), so
+// the forwarding headers win over the socket peer.
+client_ip :: proc(req: Request, peer: net.Endpoint) -> string {
+	ip := strings.trim_space(req.headers["cf-connecting-ip"] or_else "")
+	if ip == "" {
+		ip = req.headers["x-forwarded-for"] or_else ""
+		if i := strings.index_byte(ip, ','); i >= 0 {ip = ip[:i]}
+		ip = strings.trim_space(ip)
+	}
+	if ip == "" {ip = strings.trim_space(req.headers["x-real-ip"] or_else "")}
+	if ip == "" {return net.address_to_string(peer.address, context.temp_allocator)}
+	return truncate_utf8(ip, MAX_IP_LENGTH)
+}
+
+// Cut `s` to at most `n` bytes without splitting a UTF-8 sequence.
+truncate_utf8 :: proc(s: string, n: int) -> string {
+	if len(s) <= n {return s}
+	end := n
+	for end > 0 && s[end] & 0xC0 == 0x80 {end -= 1}
+	return s[:end]
+}
+
+MAX_LOGGED_MESSAGE :: 1024
+
+// The console logger writes a line with several unsynchronized writes, so
+// serialize traffic logging across connection threads. Never call this
+// while holding a client's `mu`.
+@(private = "file")
+log_mu: sync.Mutex
+
+traffic_log :: proc(ip: string, what: string, msg := "") {
+	text := msg
+	suffix := ""
+	if len(text) > MAX_LOGGED_MESSAGE {
+		text = truncate_utf8(text, MAX_LOGGED_MESSAGE)
+		suffix = "..."
+	}
+	sync.mutex_lock(&log_mu)
+	defer sync.mutex_unlock(&log_mu)
+	if msg == "" {
+		log.infof("[%s] %s", ip, what)
+	} else {
+		log.infof("[%s] %s: %s%s", ip, what, text, suffix)
+	}
+}
+
 // Read frames until the connection closes, handing complete text messages
 // to the relay.
 @(private = "file")
-websocket_session :: proc(r: ^Reader, host: string) {
-	client := client_register(r.sock, host)
+websocket_session :: proc(r: ^Reader, host: string, ip: string) {
+	client := client_register(r.sock, host, ip)
 	defer client_unregister(client)
+	traffic_log(client.ip, "connected")
+	defer traffic_log(client.ip, "disconnected")
 	client_send_auth(client)
 
 	msg := make([dynamic]u8, 0, 1024)
@@ -365,9 +416,10 @@ websocket_session :: proc(r: ^Reader, host: string) {
 		if !fin {continue}
 
 		if msg_opcode == .Text {
+			traffic_log(client.ip, "Received", string(msg[:]))
 			handle_message(client, string(msg[:]))
 		} else {
-			client_send(client, notice("error: binary messages are not supported"))
+			client_reject(client, notice("error: binary messages are not supported"))
 		}
 		clear(&msg)
 		msg_opcode = .Continuation
