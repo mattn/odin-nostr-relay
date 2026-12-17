@@ -40,11 +40,11 @@ main :: proc() {
 	log.infof("listening on port %d", config.port)
 
 	for {
-		sock, _, accept_err := net.accept_tcp(listener)
+		sock, peer, accept_err := net.accept_tcp(listener)
 		if accept_err != nil {
 			log.warnf("accept failed: %v", accept_err)
 			continue
 		}
-		thread.create_and_start_with_poly_data(sock, handle_connection, context, self_cleanup = true)
+		thread.create_and_start_with_poly_data2(sock, peer, handle_connection, context, self_cleanup = true)
 	}
 }

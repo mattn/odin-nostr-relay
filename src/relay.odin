@@ -33,6 +33,7 @@ Client :: struct {
 	challenge: [32]u8,
 	host:      string, // expected host of the AUTH relay tag
 	authed:    [dynamic]string,
+	ip:        string, // for logging
 }
 
 @(private = "file")
@@ -44,10 +45,11 @@ now :: proc() -> i64 {
 	return time.time_to_unix(time.now())
 }
 
-client_register :: proc(sock: net.TCP_Socket, host: string) -> ^Client {
+client_register :: proc(sock: net.TCP_Socket, host: string, ip: string) -> ^Client {
 	c := new(Client)
 	c.sock = sock
 	c.host = strings.clone(host)
+	c.ip = strings.clone(ip)
 	random: [16]u8
 	crypto.rand_bytes(random[:])
 	hex := "0123456789abcdef"
@@ -75,6 +77,7 @@ client_unregister :: proc(c: ^Client) {
 	}
 	delete(c.authed)
 	delete(c.host)
+	delete(c.ip)
 	free(c)
 }
 
@@ -103,6 +106,23 @@ client_write :: proc(c: ^Client, opcode: Opcode, payload: []u8) {
 
 client_send :: proc(c: ^Client, text: string) {
 	client_write(c, .Text, transmute([]u8)text)
+}
+
+// Send a NOTICE, CLOSED or rejecting OK and log it. Only the connection
+// thread calls this, never holding `c.mu`.
+client_reject :: proc(c: ^Client, text: string) {
+	traffic_log(c.ip, "Sent", text)
+	client_send(c, text)
+}
+
+@(private = "file")
+send_ok :: proc(c: ^Client, id: string, accepted: bool, msg: string) {
+	text := ok_msg(id, accepted, msg)
+	if accepted {
+		client_send(c, text)
+	} else {
+		client_reject(c, text)
+	}
 }
 
 client_is_closed :: proc(c: ^Client) -> bool {
@@ -218,30 +238,30 @@ too_deep :: proc(s: string) -> bool {
 // Handle one complete text message. Everything allocated here is temporary.
 handle_message :: proc(c: ^Client, text: string) {
 	if len(text) > MAX_MESSAGE_LENGTH {
-		client_send(c, notice("error: message too large"))
+		client_reject(c, notice("error: message too large"))
 		return
 	}
 	if !utf8.valid_string(text) {
-		client_send(c, notice("error: message is not valid UTF-8"))
+		client_reject(c, notice("error: message is not valid UTF-8"))
 		return
 	}
 	if too_deep(text) {
-		client_send(c, notice("error: message is nested too deeply"))
+		client_reject(c, notice("error: message is nested too deeply"))
 		return
 	}
 	value, err := json.parse_string(text, .JSON, true, context.temp_allocator)
 	arr, is_arr := value.(json.Array)
 	if err != nil || !is_arr {
-		client_send(c, notice("error: invalid message, expected a JSON array"))
+		client_reject(c, notice("error: invalid message, expected a JSON array"))
 		return
 	}
 	if len(arr) == 0 {
-		client_send(c, notice("error: empty message"))
+		client_reject(c, notice("error: empty message"))
 		return
 	}
 	cmd, is_str := arr[0].(json.String)
 	if !is_str {
-		client_send(c, notice("error: invalid command"))
+		client_reject(c, notice("error: invalid command"))
 		return
 	}
 	args := arr[1:]
@@ -257,7 +277,7 @@ handle_message :: proc(c: ^Client, text: string) {
 	case cmd == "CLOSE" && len(args) == 1:
 		if id, ok := sub_id(c, args[0]); ok {remove_subscription(c, id)}
 	case:
-		client_send(
+		client_reject(
 			c,
 			notice(strings.concatenate({"error: unknown or malformed command: ", cmd}, context.temp_allocator)),
 		)
@@ -268,11 +288,11 @@ handle_message :: proc(c: ^Client, text: string) {
 sub_id :: proc(c: ^Client, v: json.Value) -> (string, bool) {
 	id, ok := v.(json.String)
 	if !ok {
-		client_send(c, notice("error: subscription id must be a string"))
+		client_reject(c, notice("error: subscription id must be a string"))
 		return "", false
 	}
 	if id == "" || len(id) > MAX_SUBSCRIPTION_ID_LENGTH {
-		client_send(c, closed_msg(id, "error: invalid subscription id"))
+		client_reject(c, closed_msg(id, "error: invalid subscription id"))
 		return "", false
 	}
 	return id, true
@@ -316,13 +336,13 @@ parse_filters :: proc(c: ^Client, values: []json.Value, allocator := context.tem
 handle_req :: proc(c: ^Client, id: string, values: []json.Value) {
 	_, exists := c.subs[id]
 	if !exists && len(c.subs) >= MAX_SUBSCRIPTIONS {
-		client_send(c, closed_msg(id, "error: too many subscriptions"))
+		client_reject(c, closed_msg(id, "error: too many subscriptions"))
 		return
 	}
 	sub := new(Subscription)
 	if virtual.arena_init_growing(&sub.arena, 16 * 1024) != nil {
 		free(sub)
-		client_send(c, closed_msg(id, "error: out of memory"))
+		client_reject(c, closed_msg(id, "error: out of memory"))
 		return
 	}
 	alloc := virtual.arena_allocator(&sub.arena)
@@ -330,7 +350,7 @@ handle_req :: proc(c: ^Client, id: string, values: []json.Value) {
 	if err != "" {
 		subscription_free(sub)
 		remove_subscription(c, id)
-		client_send(c, closed_msg(id, err))
+		client_reject(c, closed_msg(id, err))
 		return
 	}
 	sub.id = strings.clone(id, alloc)
@@ -345,7 +365,7 @@ handle_req :: proc(c: ^Client, id: string, values: []json.Value) {
 		if msg, failed := db_err.?; failed {
 			subscription_free(sub)
 			remove_subscription(c, id)
-			client_send(c, closed_msg(id, msg))
+			client_reject(c, closed_msg(id, msg))
 			return
 		}
 		for raw in rows {
@@ -373,12 +393,12 @@ handle_req :: proc(c: ^Client, id: string, values: []json.Value) {
 handle_count :: proc(c: ^Client, id: string, values: []json.Value) {
 	filters, err := parse_filters(c, values)
 	if err != "" {
-		client_send(c, closed_msg(id, err))
+		client_reject(c, closed_msg(id, err))
 		return
 	}
 	n, db_err := db_count(filters, now(), c.authed[:])
 	if msg, failed := db_err.?; failed {
-		client_send(c, closed_msg(id, msg))
+		client_reject(c, closed_msg(id, msg))
 		return
 	}
 	b := strings.builder_make(context.temp_allocator)
@@ -398,11 +418,11 @@ handle_event :: proc(c: ^Client, v: json.Value) {
 		if obj, is_obj := v.(json.Object); is_obj {
 			id = obj["id"].(json.String) or_else ""
 		}
-		client_send(c, ok_msg(id, false, "invalid: malformed event"))
+		send_ok(c, id, false, "invalid: malformed event")
 		return
 	}
 	msg, accepted := accept(c, ev)
-	client_send(c, ok_msg(ev.id, accepted, msg))
+	send_ok(c, ev.id, accepted, msg)
 }
 
 @(private = "file")
@@ -463,17 +483,17 @@ handle_auth :: proc(c: ^Client, v: json.Value) {
 		if obj, is_obj := v.(json.Object); is_obj {
 			id = obj["id"].(json.String) or_else ""
 		}
-		client_send(c, ok_msg(id, false, "invalid: malformed event"))
+		send_ok(c, id, false, "invalid: malformed event")
 		return
 	}
 	err, valid := nostr.validate_auth(ev, string(c.challenge[:]), c.host, now())
 	if !valid {
-		client_send(c, ok_msg(ev.id, false, err))
+		send_ok(c, ev.id, false, err)
 		return
 	}
 	if !slice.contains(c.authed[:], ev.pubkey) {
 		if len(c.authed) >= MAX_AUTH_PUBKEYS {
-			client_send(c, ok_msg(ev.id, false, "restricted: too many authenticated pubkeys"))
+			send_ok(c, ev.id, false, "restricted: too many authenticated pubkeys")
 			return
 		}
 		pk := strings.clone(ev.pubkey)
@@ -481,5 +501,5 @@ handle_auth :: proc(c: ^Client, v: json.Value) {
 		append(&c.authed, pk)
 		sync.mutex_unlock(&c.mu)
 	}
-	client_send(c, ok_msg(ev.id, true, ""))
+	send_ok(c, ev.id, true, "")
 }
