@@ -9,6 +9,7 @@ import "core:net"
 import "core:os"
 import "core:strings"
 import "core:time"
+import "../nostr"
 
 // HTTP/1.1 and WebSocket (RFC 6455) on top of core:net. No extensions are
 // negotiated, so frames never carry compressed data.
@@ -200,7 +201,7 @@ handle_connection :: proc(sock: net.TCP_Socket) {
 		// Clients may stay idle for a long time once subscribed.
 		net.set_option(sock, .Receive_Timeout, time.Duration(0))
 		accept_websocket(sock, key)
-		websocket_session(&r)
+		websocket_session(&r, relay_host(req))
 	case req.method == "OPTIONS":
 		respond(sock, "204 No Content", CORS_HEADERS, nil)
 	case strings.contains(req.headers["accept"] or_else "", "application/nostr+json"):
@@ -273,12 +274,23 @@ close_payload :: proc(code: u16, reason: string) -> []u8 {
 	return out
 }
 
+// The host name clients authenticate against (NIP-42).
+@(private = "file")
+relay_host :: proc(req: Request) -> string {
+	if config.relay_url != "" {return nostr.url_host(config.relay_url)}
+	host := req.headers["x-forwarded-host"] or_else ""
+	if host == "" {host = req.headers["host"] or_else ""}
+	if i := strings.index_byte(host, ','); i >= 0 {host = host[:i]}
+	return nostr.url_host(host)
+}
+
 // Read frames until the connection closes, handing complete text messages
 // to the relay.
 @(private = "file")
-websocket_session :: proc(r: ^Reader) {
-	client := client_register(r.sock)
+websocket_session :: proc(r: ^Reader, host: string) {
+	client := client_register(r.sock, host)
 	defer client_unregister(client)
+	client_send_auth(client)
 
 	msg := make([dynamic]u8, 0, 1024)
 	defer delete(msg)
