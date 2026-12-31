@@ -7,7 +7,7 @@ import "../nostr"
 
 VERSION :: "0.1.0"
 
-SUPPORTED_NIPS :: [?]int{1, 9, 11, 40, 42, 45, 59, 70}
+SUPPORTED_NIPS :: [?]int{1, 9, 11, 17, 40, 42, 45, 59, 70}
 
 MAX_MESSAGE_LENGTH :: 524_288
 MAX_SUBSCRIPTIONS :: 20
