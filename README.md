@@ -37,6 +37,7 @@ The relay listens on port 8080. Configuration is done with environment variables
 | `RELAY_NAME` | `odin-nostr-relay` |
 | `RELAY_DESCRIPTION` | `A Nostr relay implemented in Odin` |
 | `RELAY_PUBKEY` / `RELAY_CONTACT` / `RELAY_ICON` | (unset) |
+| `RELAY_COUNTRIES` | `JP` (comma separated) |
 
 ## Development
 

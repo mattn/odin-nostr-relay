@@ -34,6 +34,7 @@ Config :: struct {
 	pubkey:       string,
 	contact:      string,
 	icon:         string,
+	countries:    string, // comma separated
 }
 
 config: Config
@@ -56,6 +57,7 @@ config_from_env :: proc() -> Config {
 		pubkey = env("RELAY_PUBKEY", ""),
 		contact = env("RELAY_CONTACT", ""),
 		icon = env("RELAY_ICON", ""),
+		countries = env("RELAY_COUNTRIES", "JP"),
 	}
 }
 
@@ -75,6 +77,16 @@ nip11_json :: proc(cfg: Config, allocator := context.temp_allocator) -> string {
 	if cfg.pubkey != "" {field(&b, "pubkey", cfg.pubkey)}
 	if cfg.contact != "" {field(&b, "contact", cfg.contact)}
 	if cfg.icon != "" {field(&b, "icon", cfg.icon)}
+	strings.write_string(&b, `"relay_countries":[`)
+	rest, first := cfg.countries, true
+	for part in strings.split_iterator(&rest, ",") {
+		country := strings.trim_space(part)
+		if country == "" {continue}
+		if !first {strings.write_byte(&b, ',')}
+		first = false
+		nostr.write_quoted(&b, country)
+	}
+	strings.write_string(&b, "],")
 	field(&b, "software", "https://github.com/mattn/odin-nostr-relay")
 	field(&b, "version", VERSION)
 	strings.write_string(&b, `"supported_nips":[`)
